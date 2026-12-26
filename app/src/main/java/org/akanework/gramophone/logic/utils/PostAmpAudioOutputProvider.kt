@@ -24,6 +24,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.media.AudioDeviceInfo
 import android.media.AudioManager
+import android.media.AudioTrack
 import android.media.audiofx.AudioEffect
 import android.media.audiofx.DynamicsProcessing
 import android.os.Build
@@ -36,6 +37,7 @@ import androidx.media3.common.Format
 import androidx.media3.common.MimeTypes
 import androidx.media3.common.audio.AudioManagerCompat
 import androidx.media3.common.util.Log
+import androidx.media3.common.util.Util
 import androidx.media3.exoplayer.audio.AudioOutput
 import androidx.media3.exoplayer.audio.AudioOutputProvider
 import androidx.media3.exoplayer.audio.ForwardingAudioOutput
@@ -190,7 +192,7 @@ class PostAmpAudioOutputProvider(
         // tracks getting torn down on effect creation being avoided
         if (config.audioSessionId != C.AUDIO_SESSION_ID_UNSET)
             mySetAudioSessionId(config.audioSessionId)
-        val ao = super.getAudioOutput(config) as ExtendedAudioOutput
+        val ao = createAudioOutputWithBufferFallback(config)
         ao.audioSessionId.let {
             if (it != C.AUDIO_SESSION_ID_UNSET)
                 mySetAudioSessionId(it)
@@ -202,6 +204,43 @@ class PostAmpAudioOutputProvider(
         }
         calculateGain() // parse new tags and apply to DPE/setVolume()
         return InnerAudioOutput(ao).also { currentAudioOutput = it }
+    }
+
+    private fun createAudioOutputWithBufferFallback(
+        config: AudioOutputProvider.OutputConfig
+    ): ExtendedAudioOutput {
+        try {
+            return super.getAudioOutput(config) as ExtendedAudioOutput
+        } catch (e: AudioOutputProvider.InitializationException) {
+            if (config.isOffload || config.isTunneling || !Util.isEncodingLinearPcm(config.encoding)) {
+                throw e
+            }
+            val minBufferSize = AudioTrack.getMinBufferSize(
+                config.sampleRate,
+                config.channelMask,
+                config.encoding
+            )
+            if (minBufferSize <= 0 || config.bufferSize <= minBufferSize) {
+                throw e
+            }
+            val frameSize = Util.getPcmFrameSize(
+                config.encoding,
+                Integer.bitCount(config.channelMask)
+            ).coerceAtLeast(1)
+            var bufferSize = config.bufferSize
+            while (bufferSize > minBufferSize) {
+                bufferSize = max(minBufferSize, ((bufferSize / 2) / frameSize) * frameSize)
+                try {
+                    Log.w(TAG, "AudioOutput init failed (${config.bufferSize}B), retrying with ${bufferSize}B", e)
+                    return super.getAudioOutput(
+                        config.buildUpon().setBufferSize(bufferSize).build()
+                    ) as ExtendedAudioOutput
+                } catch (_: AudioOutputProvider.InitializationException) {
+                    // Continue halving until minBufferSize is reached.
+                }
+            }
+            throw e
+        }
     }
 
     private inner class InnerAudioOutput(val ao: ExtendedAudioOutput) :
